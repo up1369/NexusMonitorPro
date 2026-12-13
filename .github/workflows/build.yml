@@ -1,0 +1,710 @@
+name: Build Nexus Monitor Pro
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Create Application
+        run: |
+          mkdir -p src/com/nexus/monitor
+          mkdir -p classes dex
+
+          cat > AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.nexus.monitor"
+              android:versionCode="1"
+              android:versionName="1.0">
+              <uses-sdk
+                  android:minSdkVersion="26"
+                  android:targetSdkVersion="35"/>
+              <application
+                  android:label="NEXUS MONITOR"
+                  android:allowBackup="false"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/com/nexus/monitor/MainActivity.java <<'EOF'
+          package com.nexus.monitor;
+
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.*;
+          import android.os.*;
+          import android.net.TrafficStats;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+          import java.io.*;
+
+          public class MainActivity extends Activity {
+
+              Dashboard dashboard;
+              Handler timer = new Handler(Looper.getMainLooper());
+
+              Runnable update = new Runnable() {
+                  @Override public void run() {
+                      dashboard.refresh();
+                      timer.postDelayed(this,1000);
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+
+                  getWindow().setStatusBarColor(Color.BLACK);
+                  getWindow().setNavigationBarColor(Color.BLACK);
+
+                  ScrollView scroll=new ScrollView(this);
+                  scroll.setBackgroundColor(Color.BLACK);
+                  scroll.setVerticalScrollBarEnabled(false);
+                  scroll.setFitsSystemWindows(true);
+
+                  dashboard=new Dashboard(this);
+                  scroll.addView(dashboard);
+
+                  setContentView(scroll);
+
+                  scroll.setOnApplyWindowInsetsListener((v,i)->{
+                      if(Build.VERSION.SDK_INT>=30){
+                          android.graphics.Insets in =
+                              i.getInsets(WindowInsets.Type.systemBars()
+                              |WindowInsets.Type.displayCutout());
+                          v.setPadding(in.left,in.top,in.right,in.bottom);
+                      } else {
+                          v.setPadding(0,i.getSystemWindowInsetTop(),
+                              0,i.getSystemWindowInsetBottom());
+                      }
+                      return i;
+                  });
+                  scroll.requestApplyInsets();
+              }
+
+              @Override protected void onResume(){
+                  super.onResume();
+                  timer.removeCallbacks(update);
+                  timer.post(update);
+              }
+
+              @Override protected void onPause(){
+                  timer.removeCallbacks(update);
+                  super.onPause();
+              }
+
+              class Dashboard extends View {
+
+                  Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
+
+                  String[] names={
+                      "CYBER BLUE",
+                      "GAMING RED",
+                      "MATRIX",
+                      "NEON PURPLE",
+                      "RACING ORANGE"
+                  };
+
+                  int[] colors={
+                      Color.rgb(0,210,255),
+                      Color.rgb(255,45,75),
+                      Color.rgb(0,255,140),
+                      Color.rgb(190,90,255),
+                      Color.rgb(255,140,25)
+                  };
+
+                  int theme=0;
+                  int accent=colors[0];
+
+                  float ram=0,storage=0;
+                  float[] history=new float[60];
+                  int samples=0;
+
+                  double totalRam,usedRam;
+                  double totalDisk,usedDisk;
+
+                  int battery=-1;
+                  float temperature=Float.NaN;
+                  int voltage=-1;
+                  int current=Integer.MIN_VALUE;
+                  int cores=Runtime.getRuntime().availableProcessors();
+
+                  long previousRx=-1,previousTx=-1;
+                  long previousTime=0;
+
+                  double download=-1,upload=-1;
+
+                  String thermal="N/A";
+                  String frequency="N/A";
+
+                  int[] freqs=new int[8];
+
+                  float scale=1;
+
+                  Dashboard(Context c){
+                      super(c);
+                      theme=getSharedPreferences("settings",0)
+                          .getInt("theme",3);
+                      accent=colors[theme];
+                      setClickable(true);
+                      setContentDescription("Nexus hardware dashboard");
+                  }
+
+                  @Override
+                  protected void onMeasure(int w,int h){
+                      int width=MeasureSpec.getSize(w);
+                      scale=width/390f;
+                      setMeasuredDimension(width,(int)(1640*scale));
+                  }
+
+                  String fmt(double n){
+                      return String.format(Locale.US,"%.1f",n);
+                  }
+
+                  int readFreq(int i){
+                      String path="/sys/devices/system/cpu/cpu"
+                          +i+"/cpufreq/scaling_cur_freq";
+
+                      try(BufferedReader r=
+                          new BufferedReader(new FileReader(path))){
+                          return Integer.parseInt(
+                              r.readLine().trim())/1000;
+                      }catch(Exception e){
+                          return -1;
+                      }
+                  }
+
+                  void refresh(){
+
+                      ActivityManager am=(ActivityManager)
+                          getSystemService(ACTIVITY_SERVICE);
+
+                      ActivityManager.MemoryInfo m=
+                          new ActivityManager.MemoryInfo();
+
+                      am.getMemoryInfo(m);
+
+                      totalRam=m.totalMem/1073741824.0;
+                      usedRam=(m.totalMem-m.availMem)/1073741824.0;
+
+                      ram=(float)(usedRam*100/totalRam);
+
+                      System.arraycopy(history,1,history,0,59);
+                      history[59]=ram;
+                      samples=Math.min(60,samples+1);
+
+                      StatFs fs=new StatFs(
+                          Environment.getDataDirectory().getPath());
+
+                      totalDisk=fs.getTotalBytes()/1000000000.0;
+                      usedDisk=(fs.getTotalBytes()
+                          -fs.getAvailableBytes())/1000000000.0;
+
+                      storage=(float)(usedDisk*100/totalDisk);
+
+                      Intent b=registerReceiver(null,
+                          new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+
+                      if(b!=null){
+                          int level=b.getIntExtra(
+                              BatteryManager.EXTRA_LEVEL,-1);
+                          int max=b.getIntExtra(
+                              BatteryManager.EXTRA_SCALE,-1);
+
+                          battery=(level>=0 && max>0)
+                              ?level*100/max:-1;
+
+                          int t=b.getIntExtra(
+                              BatteryManager.EXTRA_TEMPERATURE,
+                              Integer.MIN_VALUE);
+
+                          temperature=t==Integer.MIN_VALUE
+                              ?Float.NaN:t/10f;
+
+                          voltage=b.getIntExtra(
+                              BatteryManager.EXTRA_VOLTAGE,-1);
+                      }
+
+                      BatteryManager bm=(BatteryManager)
+                          getSystemService(BATTERY_SERVICE);
+
+                      current=bm.getIntProperty(
+                          BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+
+                      if(Build.VERSION.SDK_INT>=29){
+                          PowerManager pm=(PowerManager)
+                              getSystemService(POWER_SERVICE);
+
+                          int status=pm.getCurrentThermalStatus();
+
+                          String[] states={
+                              "NORMAL","LIGHT","MODERATE",
+                              "SEVERE","CRITICAL",
+                              "EMERGENCY","SHUTDOWN"
+                          };
+
+                          thermal=status>=0 && status<states.length
+                              ?states[status]:"N/A";
+                      }
+
+                      int maxFreq=-1;
+
+                      for(int i=0;i<freqs.length;i++){
+                          freqs[i]=readFreq(i);
+                          maxFreq=Math.max(maxFreq,freqs[i]);
+                      }
+
+                      frequency=maxFreq>0
+                          ?maxFreq+" MHz":"N/A";
+
+                      long rx=TrafficStats.getTotalRxBytes();
+                      long tx=TrafficStats.getTotalTxBytes();
+                      long now=SystemClock.elapsedRealtime();
+
+                      if(previousTime>0 && now>previousTime
+                          && previousRx>=0 && previousTx>=0
+                          && rx>=previousRx && tx>=previousTx){
+
+                          double sec=(now-previousTime)/1000.0;
+
+                          download=(rx-previousRx)/sec/1024;
+                          upload=(tx-previousTx)/sec/1024;
+                      }else{
+                          download=-1;
+                          upload=-1;
+                      }
+
+                      previousRx=rx;
+                      previousTx=tx;
+                      previousTime=now;
+
+                      invalidate();
+                  }
+
+                  void text(Canvas c,String s,float x,float y,
+                      float size,int color,boolean bold){
+
+                      p.reset();
+                      p.setAntiAlias(true);
+                      p.setColor(color);
+                      p.setTextSize(size);
+                      p.setTypeface(Typeface.create(
+                          "sans-serif",bold?Typeface.BOLD:Typeface.NORMAL));
+
+                      c.drawText(s,x,y,p);
+                  }
+
+                  void center(Canvas c,String s,float y,
+                      float size,int color){
+
+                      p.reset();
+                      p.setAntiAlias(true);
+                      p.setTypeface(Typeface.DEFAULT_BOLD);
+                      p.setTextSize(size);
+                      p.setColor(color);
+                      p.setTextAlign(Paint.Align.CENTER);
+
+                      c.drawText(s,195,y,p);
+                  }
+
+                  void card(Canvas c,float x,float y,float w,float h){
+
+                      p.reset();
+                      p.setAntiAlias(true);
+                      p.setColor(Color.rgb(15,19,30));
+
+                      RectF r=new RectF(x,y,x+w,y+h);
+                      c.drawRoundRect(r,19,19,p);
+
+                      p.setStyle(Paint.Style.STROKE);
+                      p.setStrokeWidth(1);
+                      p.setColor((accent&0x00ffffff)|0x55000000);
+
+                      c.drawRoundRect(r,19,19,p);
+                  }
+
+                  void bar(Canvas c,float x,float y,float w,float value){
+
+                      p.reset();
+                      p.setAntiAlias(true);
+                      p.setColor(Color.rgb(39,46,64));
+
+                      c.drawRoundRect(x,y,x+w,y+8,5,5,p);
+
+                      p.setColor(accent);
+
+                      float length=w*Math.min(100,
+                          Math.max(0,value))/100;
+
+                      c.drawRoundRect(x,y,x+length,y+8,5,5,p);
+                  }
+
+                  void ring(Canvas c,float value){
+
+                      RectF r=new RectF(91,125,299,333);
+
+                      p.reset();
+                      p.setAntiAlias(true);
+                      p.setStyle(Paint.Style.STROKE);
+                      p.setStrokeCap(Paint.Cap.ROUND);
+                      p.setStrokeWidth(15);
+                      p.setColor(Color.rgb(35,42,61));
+
+                      c.drawArc(r,135,270,false,p);
+
+                      p.setColor((accent&0xffffff)|0x33000000);
+                      p.setStrokeWidth(27);
+
+                      c.drawArc(r,135,270*value/100,false,p);
+
+                      p.setColor(accent);
+                      p.setStrokeWidth(13);
+
+                      c.drawArc(r,135,270*value/100,false,p);
+
+                      for(int i=0;i<=36;i++){
+                          double a=Math.toRadians(135+i*7.5);
+
+                          float x=(float)Math.cos(a);
+                          float y=(float)Math.sin(a);
+
+                          p.setStrokeWidth(i%3==0?2:1);
+                          p.setColor(i*100/36<=value
+                              ?accent:Color.DKGRAY);
+
+                          c.drawLine(195+x*119,229+y*119,
+                              195+x*125,229+y*125,p);
+                      }
+
+                      center(c,Math.round(value)+"%",236,48,Color.WHITE);
+                      center(c,"RAM USAGE",260,13,accent);
+                  }
+
+                  void graph(Canvas c){
+
+                      card(c,16,366,358,134);
+
+                      text(c,"RAM HISTORY",32,391,13,accent,true);
+                      text(c,"60 SEC",300,391,11,Color.GRAY,false);
+
+                      p.reset();
+                      p.setAntiAlias(true);
+                      p.setStrokeWidth(1);
+                      p.setColor(Color.rgb(37,44,58));
+
+                      for(int i=0;i<4;i++){
+                          c.drawLine(32,410+i*23,358,410+i*23,p);
+                      }
+
+                      Path path=new Path();
+
+                      for(int i=60-samples;i<60;i++){
+
+                          float x=32+i*(326f/59);
+                          float y=479-history[i]*0.69f;
+
+                          if(i==60-samples)path.moveTo(x,y);
+                          else path.lineTo(x,y);
+                      }
+
+                      p.setStyle(Paint.Style.STROKE);
+                      p.setStrokeWidth(7);
+                      p.setColor((accent&0xffffff)|0x33000000);
+
+                      c.drawPath(path,p);
+
+                      p.setStrokeWidth(2.5f);
+                      p.setColor(accent);
+
+                      c.drawPath(path,p);
+                  }
+
+                  String speed(double value){
+
+                      if(value<0)return "N/A";
+
+                      if(value>=1024)
+                          return fmt(value/1024)+" MB/s";
+
+                      return fmt(value)+" KB/s";
+                  }
+
+                  @Override
+                  protected void onDraw(Canvas c){
+
+                      super.onDraw(c);
+                      c.drawColor(Color.rgb(4,6,13));
+
+                      c.save();
+                      c.scale(scale,scale);
+
+                      text(c,"NEXUS",20,43,28,Color.WHITE,true);
+                      text(c,"PRO",127,43,16,accent,true);
+
+                      text(c,"SYSTEM ONLINE",21,65,10,accent,true);
+
+                      card(c,221,17,151,44);
+                      text(c,names[theme],232,44,13,accent,true);
+
+                      center(c,Build.MODEL+"  /  ANDROID "
+                          +Build.VERSION.RELEASE,94,12,Color.LTGRAY);
+
+                      ring(c,ram);
+
+                      center(c,fmt(usedRam)+" / "+fmt(totalRam)
+                          +" GiB",340,15,Color.WHITE);
+
+                      graph(c);
+
+                      card(c,16,516,173,128);
+                      card(c,201,516,173,128);
+
+                      text(c,"PROCESSOR",30,542,12,accent,true);
+                      text(c,frequency,30,581,21,Color.WHITE,true);
+                      text(c,cores+" LOGICAL CORES",30,615,
+                          11,Color.LTGRAY,false);
+
+                      text(c,"BATTERY",216,542,12,accent,true);
+                      text(c,battery<0?"N/A":battery+"%",
+                          216,581,28,Color.WHITE,true);
+
+                      text(c,Float.isNaN(temperature)?"N/A":
+                          fmt(temperature)+" °C",216,615,17,
+                          !Float.isNaN(temperature)&&temperature>=45
+                          ?Color.RED:accent,true);
+
+                      card(c,16,660,358,125);
+
+                      text(c,"INTERNAL STORAGE",31,688,13,accent,true);
+                      text(c,Math.round(storage)+"%",
+                          298,690,20,Color.WHITE,true);
+
+                      bar(c,31,710,328,storage);
+
+                      text(c,fmt(usedDisk)+" / "+fmt(totalDisk)
+                          +" GB",31,744,16,Color.WHITE,true);
+
+                      text(c,fmt(totalDisk-usedDisk)+" GB AVAILABLE",
+                          31,767,11,Color.LTGRAY,false);
+
+                      card(c,16,801,358,260);
+
+                      text(c,"CPU CORE FREQUENCY",31,830,
+                          14,accent,true);
+
+                      for(int i=0;i<8;i++){
+
+                          int y=856+i*24;
+
+                          text(c,"CPU "+i,31,y,12,Color.WHITE,false);
+
+                          if(freqs[i]>0){
+
+                              bar(c,95,y-8,140,
+                                  Math.min(100,freqs[i]/40f));
+
+                              text(c,freqs[i]+" MHz",
+                                  251,y,12,accent,true);
+
+                          }else{
+
+                              text(c,"N/A",251,y,12,Color.GRAY,false);
+                          }
+                      }
+
+                      text(c,"Bar scale: 0-4000 MHz",
+                          31,1045,10,Color.GRAY,false);
+
+                      card(c,16,1077,358,154);
+
+                      text(c,"POWER MONITOR",31,1104,14,accent,true);
+
+                      text(c,"Voltage",31,1135,14,Color.LTGRAY,false);
+
+                      text(c,voltage>0?fmt(voltage/1000.0)+" V":
+                          "N/A",240,1135,15,Color.WHITE,true);
+
+                      text(c,"Current",31,1167,14,Color.LTGRAY,false);
+
+                      text(c,current==Integer.MIN_VALUE?"N/A":
+                          fmt(current/1000.0)+" mA",
+                          240,1167,15,Color.WHITE,true);
+
+                      text(c,"Thermal status",31,1200,14,
+                          Color.LTGRAY,false);
+
+                      text(c,thermal,230,1200,13,accent,true);
+
+                      card(c,16,1247,358,135);
+
+                      text(c,"NETWORK SPEED",31,1275,14,accent,true);
+
+                      text(c,"DOWNLOAD",31,1306,11,Color.GRAY,true);
+                      text(c,"UPLOAD",210,1306,11,Color.GRAY,true);
+
+                      text(c,speed(download),31,1344,17,
+                          Color.WHITE,true);
+
+                      text(c,speed(upload),210,1344,17,
+                          Color.WHITE,true);
+
+                      card(c,16,1398,358,148);
+
+                      text(c,"DEVICE INFORMATION",31,1426,
+                          14,accent,true);
+
+                      text(c,Build.MANUFACTURER+" / "+Build.MODEL,
+                          31,1457,14,Color.WHITE
+                                                    ,true);
+
+                      text(c,"ANDROID "+Build.VERSION.RELEASE,
+                          31,1486,14,Color.WHITE,false);
+
+                      text(c,Build.SUPPORTED_ABIS[0],
+                          31,1515,14,accent,true);
+
+                      center(c,"NEXUS MONITOR PRO",1580,
+                          15,accent);
+
+                      center(c,"TAP THE THEME BUTTON TO CHANGE COLORS",
+                          1610,10,Color.GRAY);
+
+                      c.restore();
+                  }
+
+                  @Override
+                  public boolean onTouchEvent(MotionEvent e){
+
+                      float x=e.getX()/scale;
+                      float y=e.getY()/scale;
+
+                      if(e.getAction()==MotionEvent.ACTION_UP){
+
+                          if(x>=221 && x<=372 &&
+                              y>=17 && y<=61){
+
+                              performClick();
+                          }
+                      }
+
+                      return true;
+                  }
+
+                  @Override
+                  public boolean performClick(){
+
+                      super.performClick();
+
+                      theme=(theme+1)%colors.length;
+
+                      accent=colors[theme];
+
+                      getSharedPreferences("settings",0)
+                          .edit()
+                          .putInt("theme",theme)
+                          .apply();
+
+                      invalidate();
+
+                      return true;
+                  }
+              }
+          }
+          EOF
+
+      - name: Compile Application
+        run: |
+          set -e
+
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          API="$ANDROID_HOME/platforms/android-35/android.jar"
+
+          javac \
+            -source 8 \
+            -target 8 \
+            -encoding UTF-8 \
+            -classpath "$API" \
+            -d classes \
+            src/com/nexus/monitor/MainActivity.java
+
+          jar cf app.jar -C classes .
+
+          "$BT/d8" \
+            --lib "$API" \
+            --min-api 26 \
+            --output dex \
+            app.jar
+
+          "$BT/aapt" package \
+            -f \
+            -M AndroidManifest.xml \
+            -I "$API" \
+            -F unsigned.apk
+
+          cp dex/classes.dex .
+
+          zip -j unsigned.apk classes.dex
+
+          "$BT/zipalign" \
+            -f 4 \
+            unsigned.apk \
+            aligned.apk
+
+      - name: Sign APK
+        run: |
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+
+          keytool -genkeypair \
+            -keystore nexus.jks \
+            -storepass android \
+            -keypass android \
+            -alias nexus \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Nexus Monitor"
+
+          "$BT/apksigner" sign \
+            --ks nexus.jks \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out NexusMonitorPro.apk \
+            aligned.apk
+
+          "$BT/apksigner" verify NexusMonitorPro.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nexus-Monitor-Pro
+          path: NexusMonitorPro.apk
